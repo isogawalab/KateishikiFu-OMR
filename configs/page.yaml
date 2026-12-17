@@ -1,0 +1,10 @@
+protocol: page
+confidence: 0.1
+tau: 0.5
+window: 3
+imgsz: 1280
+nms_iou: 0.6
+evaluation_iou: 0.5
+seed: 42
+symbol_to_pitch: {ichi: 62, ni: 63, san: 65, shi: 67, go: 68, roku: 70, shichi: 72}
+octuple_defaults: {unknown_pitch: 60, program: 0, duration: 16, velocity: 24, time_signature: 9, tempo: 35}

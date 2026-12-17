@@ -1,0 +1,642 @@
+diff --git a/binarize_pretrain.sh b/binarize_pretrain.sh
+index 10afa2a..e5c1c95 100644
+--- a/binarize_pretrain.sh
++++ b/binarize_pretrain.sh
+@@ -4,7 +4,8 @@
+ [[ -z "$1" ]] && { echo "PREFIX is empty" ; exit 1; }
+ PREFIX=$1
+ [[ -d "${PREFIX}_data_bin" ]] && { echo "output directory ${PREFIX}_data_bin already exists" ; exit 1; }
+-fairseq-preprocess \
++FAIRSEQ_PREPROCESS=${FAIRSEQ_PREPROCESS:-fairseq-preprocess}
++"${FAIRSEQ_PREPROCESS}" \
+     --only-source \
+     --srcdict ${PREFIX}_data_raw/dict.txt \
+     --trainpref ${PREFIX}_data_raw/midi_train.txt \
+diff --git a/evaluation/eval_masked_midi.py b/evaluation/eval_masked_midi.py
+index 278111b..d883ceb 100644
+--- a/evaluation/eval_masked_midi.py
++++ b/evaluation/eval_masked_midi.py
+@@ -40,15 +40,37 @@ FIELD_NAMES = (
+ def parse_args():
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--checkpoint", required=True)
+-    parser.add_argument("--midi-zip", required=True)
++    input_group = parser.add_mutually_exclusive_group(required=True)
++    input_group.add_argument(
++        "--midi-input",
++        help="MIDI file, directory containing MIDI files, or MIDI zip archive",
++    )
++    input_group.add_argument(
++        "--midi-zip",
++        help="deprecated alias for --midi-input",
++    )
+     parser.add_argument("--samples", type=int, default=10)
+     parser.add_argument("--seed", type=int, default=1)
+     parser.add_argument("--mask-prob", type=float, default=0.15)
+     parser.add_argument(
+         "--mask-strategy",
+-        choices=("bar", "compound", "element"),
++        choices=(
++            "bar",
++            "compound",
++            "element",
++            "compound-single",
++            "compound-span2",
++            "pitch",
++            "pitch-single",
++            "pitch-span2",
++            "pitch-position",
++        ),
+         default="bar",
+-        help="bar matches MusicBERT pre-training: mask measure-program groups",
++        help=(
++            "bar matches MusicBERT pre-training: mask measure-program groups; "
++            "compound masks full notes; element masks individual OctupleMIDI fields; "
++            "pitch variants mask pitch only; pitch-position masks pitch and position"
++        ),
+     )
+     parser.add_argument(
+         "--max-notes",
+@@ -56,6 +78,12 @@ def parse_args():
+         default=1000,
+         help="maximum notes per MIDI segment; 1000 matches pre-training",
+     )
++    parser.add_argument(
++        "--segments-per-file",
++        type=int,
++        default=1,
++        help="number of random segments to evaluate per MIDI file",
++    )
+     parser.add_argument("--device", default="auto", help="auto, cpu, or cuda")
+     parser.add_argument(
+         "--output-dir",
+@@ -73,16 +101,53 @@ def choose_device(requested):
+     return torch.device(requested)
+ 
+ 
++def midi_input_reader(path):
++    input_path = Path(path)
++    if input_path.is_dir():
++        paths = sorted(
++            item for item in input_path.rglob("*")
++            if item.is_file() and item.suffix.lower() in (".mid", ".midi"))
++        if not paths:
++            raise ValueError("no MIDI files found in directory: {}".format(path))
++        paths_by_name = {str(midi_path): midi_path for midi_path in paths}
++        return list(paths_by_name), lambda name: paths_by_name[name].read_bytes()
++    if input_path.suffix.lower() in (".mid", ".midi"):
++        return [str(input_path)], lambda name: Path(name).read_bytes()
++    if zipfile.is_zipfile(str(input_path)):
++        with zipfile.ZipFile(str(input_path)) as midi_zip:
++            names = sorted(
++                name for name in midi_zip.namelist()
++                if name.lower().endswith((".mid", ".midi")))
++        if not names:
++            raise ValueError("no MIDI files found in zip: {}".format(path))
++
++        def read_zip_member(name):
++            with zipfile.ZipFile(str(input_path)) as midi_zip:
++                return midi_zip.read(name)
++
++        return names, read_zip_member
++    raise ValueError(
++        "MIDI input must be a .mid/.midi file, directory, or zip: {}".format(
++            path))
++
++
+ def load_model(checkpoint, device):
+-    # Published MusicBERT checkpoints use the newer cfg field, while fairseq
+-    # 0.10.0 expects args. Build from cfg explicitly to retain compatibility.
+-    state = torch.load(checkpoint, map_location="cpu")
++    # 公開 MusicBERT checkpoint は新しい cfg 形式を使う一方で、fairseq 0.10.0 は
++    # args を期待するため、cfg から明示的に model/task を組み立てる。
++    try:
++        state = torch.load(checkpoint, map_location="cpu", weights_only=False)
++    except TypeError:
++        state = torch.load(checkpoint, map_location="cpu")
+     with tempfile.TemporaryDirectory(prefix="musicbert-eval-") as data_dir:
+         preprocess.gen_dictionary(os.path.join(data_dir, "dict.txt"))
+-        task_args = state["cfg"].task
++        if "cfg" in state:
++            task_args = state["cfg"].task
++            model_args = state["cfg"].model
++        else:
++            task_args = state["args"]
++            model_args = state["args"]
+         task_args.data = data_dir
+         task = tasks.setup_task(task_args)
+-        model_args = state["cfg"].model
+         model_args.arch = "musicbert_base"
+         model_args._name = "musicbert_base"
+         model = task.build_model(model_args)
+@@ -110,6 +175,23 @@ def select_segment(encoding, max_notes, rng):
+ 
+ def make_mask(encoding, strategy, probability, rng):
+     mask = [False] * (len(encoding) * 8 + 16)
++    def mask_fields(note_idx, fields):
++        for field in fields:
++            mask[8 + note_idx * 8 + field] = True
++
++    def random_note_indices():
++        selected = [idx for idx in range(len(encoding))
++                    if rng.random() < probability]
++        if not selected:
++            selected.append(rng.randrange(len(encoding)))
++        return selected
++
++    def span2_indices():
++        if len(encoding) == 1:
++            return [0]
++        start = rng.randrange(len(encoding) - 1)
++        return [start, start + 1]
++
+     if strategy == "bar":
+         groups = sorted(set((note[0], note[2]) for note in encoding))
+         selected = set(group for group in groups if rng.random() < probability)
+@@ -117,17 +199,27 @@ def make_mask(encoding, strategy, probability, rng):
+             selected.add(rng.choice(groups))
+         for note_idx, note in enumerate(encoding):
+             if (note[0], note[2]) in selected:
+-                for field in range(8):
+-                    mask[8 + note_idx * 8 + field] = True
++                mask_fields(note_idx, range(8))
+     elif strategy == "compound":
+-        selected = [idx for idx in range(len(encoding))
+-                    if rng.random() < probability]
+-        if not selected:
+-            selected.append(rng.randrange(len(encoding)))
+-        for note_idx in selected:
+-            for field in range(8):
+-                mask[8 + note_idx * 8 + field] = True
+-    else:
++        for note_idx in random_note_indices():
++            mask_fields(note_idx, range(8))
++    elif strategy == "compound-single":
++        mask_fields(rng.randrange(len(encoding)), range(8))
++    elif strategy == "compound-span2":
++        for note_idx in span2_indices():
++            mask_fields(note_idx, range(8))
++    elif strategy == "pitch":
++        for note_idx in random_note_indices():
++            mask_fields(note_idx, (3,))
++    elif strategy == "pitch-single":
++        mask_fields(rng.randrange(len(encoding)), (3,))
++    elif strategy == "pitch-span2":
++        for note_idx in span2_indices():
++            mask_fields(note_idx, (3,))
++    elif strategy == "pitch-position":
++        for note_idx in random_note_indices():
++            mask_fields(note_idx, (1, 3))
++    elif strategy == "element":
+         selected = []
+         for note_idx in range(len(encoding)):
+             for field in range(8):
+@@ -151,25 +243,46 @@ def evaluate_encoding(model, dictionary, encoding, strategy, probability, rng,
+         logits, _ = model(model_input.unsqueeze(0).to(device))
+         logits = logits[0, masked.to(device)]
+         predictions = logits.argmax(dim=-1).cpu()
+-        top5 = logits.topk(5, dim=-1).indices.cpu()
++        top5_values, top5_indices = logits.topk(5, dim=-1)
++        top5_probabilities = torch.softmax(logits, dim=-1).gather(
++            1, top5_indices).cpu()
++        top5_logits = top5_values.cpu()
++        top5 = top5_indices.cpu()
++        top3 = top5[:, :3]
+         losses = torch.nn.functional.cross_entropy(
+             logits, target.to(device), reduction="none").cpu()
+ 
+     result = defaultdict(float)
+     result["tokens"] = len(target)
+     result["correct"] = predictions.eq(target).sum().item()
++    result["top3_correct"] = top3.eq(target.unsqueeze(1)).any(dim=1).sum().item()
+     result["top5_correct"] = top5.eq(target.unsqueeze(1)).any(dim=1).sum().item()
+     result["cross_entropy_sum"] = losses.sum().item()
+     exact_by_note = defaultdict(list)
+     predictions_by_note = defaultdict(dict)
++    top3_by_note = defaultdict(dict)
++    top5_by_note = defaultdict(dict)
++    top5_logits_by_note = defaultdict(dict)
++    top5_probabilities_by_note = defaultdict(dict)
+     masked_positions = masked.nonzero(as_tuple=False).flatten().tolist()
+-    for idx, prediction, expected in zip(masked_positions, predictions, target):
++    for (idx, prediction, expected, top3_items, top5_items,
++         top5_logit_items, top5_probability_items) in zip(
++            masked_positions, predictions, target, top3, top5,
++            top5_logits, top5_probabilities):
+         note_idx = (idx - 8) // 8
+         field_idx = (idx - 8) % 8
+         correct = int(prediction.item() == expected.item())
+         exact_by_note[note_idx].append(correct)
+         predictions_by_note[note_idx][field_idx] = (
+             dictionary.symbols[prediction.item()])
++        top3_by_note[note_idx][field_idx] = [
++            dictionary.symbols[item.item()] for item in top3_items]
++        top5_by_note[note_idx][field_idx] = [
++            dictionary.symbols[item.item()] for item in top5_items]
++        top5_logits_by_note[note_idx][field_idx] = [
++            "{:.8g}".format(item.item()) for item in top5_logit_items]
++        top5_probabilities_by_note[note_idx][field_idx] = [
++            "{:.8g}".format(item.item()) for item in top5_probability_items]
+         result["{}_tokens".format(FIELD_NAMES[field_idx])] += 1
+         result["{}_correct".format(FIELD_NAMES[field_idx])] += correct
+     result["notes"] = len(exact_by_note)
+@@ -178,6 +291,10 @@ def evaluate_encoding(model, dictionary, encoding, strategy, probability, rng,
+     for note_idx, correctness in sorted(exact_by_note.items()):
+         note = encoding[note_idx]
+         predicted = predictions_by_note[note_idx]
++        top3_predicted = top3_by_note[note_idx]
++        top5_predicted = top5_by_note[note_idx]
++        top5_logits_predicted = top5_logits_by_note[note_idx]
++        top5_probabilities_predicted = top5_probabilities_by_note[note_idx]
+         errors = [FIELD_NAMES[field_idx] for field_idx, correct
+                   in zip(sorted(predicted), correctness) if not correct]
+         note_rows.append({
+@@ -200,6 +317,18 @@ def evaluate_encoding(model, dictionary, encoding, strategy, probability, rng,
+                 for field_idx in sorted(predicted)),
+             "predicted_tokens": " ".join(
+                 predicted[field_idx] for field_idx in sorted(predicted)),
++            "top3_tokens": " | ".join(
++                " ".join(top3_predicted[field_idx])
++                for field_idx in sorted(top3_predicted)),
++            "top5_tokens": " | ".join(
++                " ".join(top5_predicted[field_idx])
++                for field_idx in sorted(top5_predicted)),
++            "top5_logits": " | ".join(
++                " ".join(top5_logits_predicted[field_idx])
++                for field_idx in sorted(top5_logits_predicted)),
++            "top5_probabilities": " | ".join(
++                " ".join(top5_probabilities_predicted[field_idx])
++                for field_idx in sorted(top5_probabilities_predicted)),
+             "note_exact_match": int(not errors),
+         })
+     return result, note_rows
+@@ -214,20 +343,23 @@ def ratio(total, numerator, denominator):
+     return total[numerator] / total[denominator] if total[denominator] else None
+ 
+ 
+-def summarize(total, args, files_seen, files_evaluated, device):
++def summarize(total, args, midi_input, files_seen, files_evaluated, device):
+     summary = {
+         "checkpoint": args.checkpoint,
+-        "midi_zip": args.midi_zip,
++        "midi_input": midi_input,
+         "device": str(device),
+         "seed": args.seed,
+         "mask_strategy": args.mask_strategy,
+         "mask_probability": args.mask_prob,
+         "requested_samples": args.samples,
++        "segments_per_file": args.segments_per_file,
+         "files_seen": files_seen,
+         "files_evaluated": files_evaluated,
++        "segments_evaluated": int(total["segments"]),
+         "masked_tokens": int(total["tokens"]),
+         "masked_notes": int(total["notes"]),
+         "token_accuracy": ratio(total, "correct", "tokens"),
++        "top3_accuracy": ratio(total, "top3_correct", "tokens"),
+         "top5_accuracy": ratio(total, "top5_correct", "tokens"),
+         "cross_entropy": total["cross_entropy_sum"] / total["tokens"]
+         if total["tokens"] else None,
+@@ -335,6 +467,13 @@ table { border-collapse: collapse; width: 100%; font-size: 12px; }
+ th, td { border: 1px solid #dfe3e8; padding: 5px 7px; text-align: left; }
+ th { background: #f0f2f5; position: sticky; top: 0; }
+ .table-wrap { max-height: 320px; overflow: auto; }
++.playhead { stroke: #ff6d00; stroke-width: 2; pointer-events: none; }
++.staff-note { cursor: pointer; }
++.staff-note:hover { stroke: #111; stroke-width: 1.5; }
++.staff-line { stroke: #444; stroke-width: 1; }
++.ledger { stroke: #444; stroke-width: 1; }
++.measure-label { fill: #5f6368; font-size: 11px; }
++.accidental { fill: #202124; font-size: 11px; }
+ </style>
+ </head>
+ <body>
+@@ -359,6 +498,10 @@ th { background: #f0f2f5; position: sticky; top: 0; }
+   <button id="play" type="button">Play（再生）</button>
+   <button id="stop" type="button">Stop（停止）</button>
+   <span id="playStatus">stopped（停止中）</span>
++  <label style="min-width:240px">Playback position（再生位置）
++    <input id="playProgress" type="range" min="0" max="1000" value="0">
++  </label>
++  <span id="playTime">0.0 / 0.0 sec</span>
+ </div>
+ <div class="panel legend">
+   <span><i class="swatch" style="background:#bdbdbd"></i>unmasked context</span>
+@@ -367,6 +510,14 @@ th { background: #f0f2f5; position: sticky; top: 0; }
+   <span><i class="swatch" style="background:#9467bd"></i>predicted pitch for an error</span>
+ </div>
+ <div class="scroll"><svg id="roll" height="560"></svg></div>
++<div class="panel">
++  <h2>Staff view（五線譜ビュー）</h2>
++  <p style="margin:0 0 8px;font-size:13px;color:#5f6368">
++    Blue = correctly reconstructed masked note, red = error, gray = unmasked context.
++    Purple marks the predicted pitch when it differs from the source pitch.
++  </p>
++  <div class="scroll"><svg id="staff" height="420"></svg></div>
++</div>
+ <div class="panel"><h2>Selected note</h2><div id="detail">Click a note block.</div></div>
+ <div class="panel"><h2>Aggregate metrics</h2><pre id="summary"></pre></div>
+ <div class="panel"><h2>Visible errors</h2><div class="table-wrap">
+@@ -393,7 +544,7 @@ const fieldLabels = {
+ };
+ const els = Object.fromEntries(["file", "program", "field", "zoom", "context",
+   "correct", "errors", "prediction", "playMode", "playSpeed", "play", "stop",
+-  "playStatus", "roll", "detail", "summary", "errorRows"]
++  "playStatus", "playProgress", "playTime", "roll", "staff", "detail", "summary", "errorRows"]
+   .map(id => [id, document.getElementById(id)]));
+ els.summary.textContent = JSON.stringify(data.summary, null, 2);
+ Object.keys(data.notesByFile).forEach(file => els.file.add(new Option(file, file)));
+@@ -436,19 +587,62 @@ function detail(note) {
+     <div><b>source note index</b>${note.source_note_index}</div>${items}
+     <div><b>masked</b>${note.is_masked}</div><div><b>errors</b>${note.error_fields || "-"}</div>
+     <div><b>expected tokens</b>${note.expected_tokens || "-"}</div>
+-    <div><b>predicted tokens</b>${note.predicted_tokens || "-"}</div></div>`;
++    <div><b>predicted tokens</b>${note.predicted_tokens || "-"}</div>
++    <div><b>top3 tokens</b>${note.top3_tokens || "-"}</div>
++    <div><b>top5 tokens</b>${note.top5_tokens || "-"}</div></div>`;
+ }
+ let audioContext = null;
+ let activeAudioNodes = [];
+ let stopTimer = null;
++let playAnimation = null;
++let playbackStartTime = 0;
++let playbackDuration = 0;
++let currentPlaybackPosition = null;
++let rollGeometry = null;
++let staffGeometry = null;
+ function decodedTempo(encoded) { return Math.pow(2, encoded / 12) * 16; }
+ function stopPlayback() {
+   activeAudioNodes.forEach(node => { try { node.stop(); } catch (_) {} });
+   activeAudioNodes = [];
+   if (stopTimer) clearTimeout(stopTimer);
++  if (playAnimation) cancelAnimationFrame(playAnimation);
+   stopTimer = null;
++  playAnimation = null;
++  currentPlaybackPosition = null;
++  els.playProgress.value = 0;
++  updatePlayheads();
++  updatePlayTime(0, playbackDuration);
+   els.playStatus.textContent = "stopped（停止中）";
+ }
++function updatePlayTime(elapsed, total) {
++  els.playTime.textContent = `${elapsed.toFixed(1)} / ${total.toFixed(1)} sec`;
++}
++function drawSvgPlayhead(root, geometry) {
++  if (!root || !geometry) return;
++  const old = root.querySelector(".playhead");
++  if (old) old.remove();
++  if (currentPlaybackPosition === null) return;
++  const x = geometry.left + (currentPlaybackPosition - geometry.start) * geometry.scaleX;
++  if (x < geometry.left || x > geometry.width) return;
++  root.append(svg("line", {
++    x1:x, x2:x, y1:geometry.top, y2:geometry.bottom, class:"playhead"
++  }));
++}
++function updatePlayheads() {
++  drawSvgPlayhead(els.roll, rollGeometry);
++  drawSvgPlayhead(els.staff, staffGeometry);
++}
++function playbackTick(startPosition, secondsPerPosition) {
++  const elapsed = Math.max(0, audioContext.currentTime - playbackStartTime);
++  const progress = playbackDuration ? Math.min(1, elapsed / playbackDuration) : 0;
++  currentPlaybackPosition = startPosition + elapsed / secondsPerPosition;
++  els.playProgress.value = Math.round(progress * 1000);
++  updatePlayTime(Math.min(elapsed, playbackDuration), playbackDuration);
++  updatePlayheads();
++  if (elapsed < playbackDuration) {
++    playAnimation = requestAnimationFrame(() => playbackTick(startPosition, secondsPerPosition));
++  }
++}
+ function scheduleTone(note, start, duration, pitch, velocity) {
+   if (note.program === 128 || pitch >= 128) {
+     const buffer = audioContext.createBuffer(1, Math.max(1, audioContext.sampleRate * Math.min(duration, .12)),
+@@ -508,6 +702,13 @@ async function playPlayback() {
+     scheduleTone(note, audioStart + start, duration, pitch, velocity);
+     end = Math.max(end, start + duration);
+   });
++  playbackStartTime = audioStart;
++  playbackDuration = end;
++  currentPlaybackPosition = startPosition;
++  els.playProgress.value = 0;
++  updatePlayTime(0, end);
++  updatePlayheads();
++  playAnimation = requestAnimationFrame(() => playbackTick(startPosition, secondsPerPosition));
+   els.playStatus.textContent = `${els.playMode.value} / ${end.toFixed(1)} sec（再生中）`;
+   stopTimer = setTimeout(stopPlayback, (end + .2) * 1000);
+ }
+@@ -538,6 +739,7 @@ function draw() {
+   els.roll.replaceChildren();
+   els.roll.setAttribute("width", width);
+   els.roll.setAttribute("height", height);
++  rollGeometry = {left, top, bottom:height - 20, width, start, scaleX};
+   for (let pitch = Math.ceil(minPitch / 12) * 12; pitch <= maxPitch; pitch += 12) {
+     const y = top + (maxPitch - pitch) * rowHeight;
+     els.roll.append(svg("line", {x1:left, x2:width, y1:y, y2:y, class:"grid"}));
+@@ -576,8 +778,91 @@ function draw() {
+   els.errorRows.innerHTML = errors.map(note => `<tr><td>${note.source_note_index}</td>
+     <td>${note.measure}</td><td>${note.position}</td><td>${note.program}</td>
+     <td>${note.pitch}</td><td>${note.error_fields}</td><td>${note.predicted_tokens}</td></tr>`).join("");
++  drawStaff(notes, filtered, start, end);
++  updatePlayheads();
+ }
+-function changeFile() { resetPrograms(data.notesByFile[els.file.value] || []); draw(); }
++function pitchName(pitch) {
++  const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
++  return names[pitch % 12] + (Math.floor(pitch / 12) - 1);
++}
++function staffStep(pitch) {
++  const naturalSteps = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
++  const octave = Math.floor(pitch / 12) - 1;
++  return octave * 7 + naturalSteps[pitch % 12];
++}
++function isSharp(pitch) { return [1, 3, 6, 8, 10].includes(pitch % 12); }
++function drawStaff(notes, filtered, start, end) {
++  const scaleX = Number(els.zoom.value);
++  const left = 54, top = 36, lineGap = 10, systemGap = 76;
++  const measureWidth = 128 * scaleX;
++  const measures = [...new Set(notes.map(note => note.measure))].sort((a, b) => a - b);
++  const firstMeasure = measures.length ? measures[0] : 0;
++  const lastMeasure = measures.length ? measures[measures.length - 1] : 0;
++  const width = Math.max(900, left + (lastMeasure - firstMeasure + 1) * measureWidth + 40);
++  const visiblePitches = filtered.map(note => note.pitch);
++  const minPitch = visiblePitches.length ? Math.min(...visiblePitches) : 60;
++  const maxPitch = visiblePitches.length ? Math.max(...visiblePitches) : 72;
++  const baseStep = staffStep(64);
++  const topStaffStep = staffStep(Math.max(77, maxPitch + 2));
++  const lowStaffStep = staffStep(Math.min(60, minPitch - 2));
++  const extraTop = Math.max(0, topStaffStep - staffStep(77)) * lineGap / 2;
++  const extraBottom = Math.max(0, baseStep - lowStaffStep) * lineGap / 2;
++  const height = top + extraTop + 4 * lineGap + extraBottom + systemGap;
++  const staffTop = top + extraTop;
++  els.staff.replaceChildren();
++  els.staff.setAttribute("width", width);
++  els.staff.setAttribute("height", height);
++  for (let i = 0; i < 5; i++) {
++    const y = staffTop + i * lineGap;
++    els.staff.append(svg("line", {x1:left, x2:width - 25, y1:y, y2:y, class:"staff-line"}));
++  }
++  measures.forEach(measure => {
++    const x = left + (measure - firstMeasure) * measureWidth;
++    els.staff.append(svg("line", {x1:x, x2:x, y1:staffTop, y2:staffTop + 4 * lineGap, class:"bar-grid"}));
++    const label = svg("text", {x:x + 3, y:staffTop + 4 * lineGap + 16, class:"measure-label"});
++    label.textContent = "m" + measure;
++    els.staff.append(label);
++  });
++  filtered.forEach(note => {
++    const x = left + (note.measure - firstMeasure) * measureWidth + note.position * scaleX;
++    const y = staffTop + 4 * lineGap - (staffStep(note.pitch) - baseStep) * lineGap / 2;
++    const fill = !note.is_masked ? "#bdbdbd" : isError(note) ? "#d62728" : "#1f77b4";
++    const noteHead = svg("ellipse", {cx:x, cy:y, rx:5.5, ry:4, fill, class:"staff-note"});
++    noteHead.addEventListener("click", () => detail(note));
++    els.staff.append(noteHead);
++    if (isSharp(note.pitch)) {
++      const accidental = svg("text", {x:x - 16, y:y + 4, class:"accidental"});
++      accidental.textContent = "#";
++      els.staff.append(accidental);
++    }
++    const step = staffStep(note.pitch);
++    for (let ledgerStep = baseStep - 2; ledgerStep >= step; ledgerStep -= 2) {
++      const ledgerY = staffTop + 4 * lineGap - (ledgerStep - baseStep) * lineGap / 2;
++      els.staff.append(svg("line", {x1:x - 8, x2:x + 8, y1:ledgerY, y2:ledgerY, class:"ledger"}));
++    }
++    for (let ledgerStep = staffStep(77) + 2; ledgerStep <= step; ledgerStep += 2) {
++      const ledgerY = staffTop + 4 * lineGap - (ledgerStep - baseStep) * lineGap / 2;
++      els.staff.append(svg("line", {x1:x - 8, x2:x + 8, y1:ledgerY, y2:ledgerY, class:"ledger"}));
++    }
++    const title = svg("title");
++    title.textContent = `${pitchName(note.pitch)} source=${note.source_note_index} ${note.error_fields || ""}`;
++    noteHead.append(title);
++    const predictedPitch = tokenValue(note.predicted_tokens, 3);
++    if (els.prediction.checked && note.is_masked && isError(note) &&
++        predictedPitch !== null && predictedPitch !== note.pitch) {
++      const py = staffTop + 4 * lineGap - (staffStep(predictedPitch) - baseStep) * lineGap / 2;
++      const predicted = svg("ellipse", {cx:x + 10, cy:py, rx:4.5, ry:3.2,
++        fill:"#9467bd", class:"staff-note"});
++      predicted.addEventListener("click", () => detail(note));
++      els.staff.append(predicted);
++    }
++  });
++  staffGeometry = {
++    left, top:staffTop - 20, bottom:staffTop + 4 * lineGap + 22, width,
++    start:firstMeasure * 128, scaleX
++  };
++}
++function changeFile() { stopPlayback(); resetPrograms(data.notesByFile[els.file.value] || []); draw(); }
+ els.file.addEventListener("change", changeFile);
+ els.play.addEventListener("click", playPlayback);
+ els.stop.addEventListener("click", stopPlayback);
+@@ -596,8 +881,11 @@ def main():
+     args = parse_args()
+     if not 0 < args.mask_prob <= 1:
+         raise ValueError("--mask-prob must be in (0, 1]")
++    if args.segments_per_file < 1:
++        raise ValueError("--segments-per-file must be >= 1")
+     rng = random.Random(args.seed)
+     device = choose_device(args.device)
++    midi_input = args.midi_input or args.midi_zip
+     print("loading checkpoint on {}: {}".format(device, args.checkpoint),
+           flush=True)
+     model, dictionary = load_model(args.checkpoint, device)
+@@ -607,59 +895,73 @@ def main():
+     notes_by_file = {}
+     files_seen = 0
+     files_evaluated = 0
+-    with zipfile.ZipFile(args.midi_zip) as midi_zip:
+-        names = [name for name in midi_zip.namelist()
+-                 if name.lower().endswith((".mid", ".midi"))]
+-        rng.shuffle(names)
+-        for name in names:
+-            if files_evaluated >= args.samples:
+-                break
+-            files_seen += 1
+-            try:
+-                midi = miditoolkit.MidiFile(
+-                    file=io.BytesIO(midi_zip.read(name)))
+-                encoding = preprocess.MIDI_to_encoding(midi)
+-                if not encoding:
+-                    raise ValueError("empty encoding")
+-                encoding, source_note_offset = select_segment(
++    names, read_midi = midi_input_reader(midi_input)
++    rng.shuffle(names)
++    for name in names:
++        if files_evaluated >= args.samples:
++            break
++        files_seen += 1
++        try:
++            midi = miditoolkit.MidiFile(file=io.BytesIO(read_midi(name)))
++            encoding = preprocess.MIDI_to_encoding(midi)
++            if not encoding:
++                raise ValueError("empty encoding")
++            evaluated_for_file = 0
++            for segment_index in range(args.segments_per_file):
++                if segment_index > 0 and len(encoding) <= args.max_notes:
++                    break
++                segment, source_note_offset = select_segment(
+                     encoding, args.max_notes, rng)
++                file_key = name
++                if args.segments_per_file > 1:
++                    file_key = "{}#segment{}".format(name, segment_index + 1)
+                 result, file_note_rows = evaluate_encoding(
+-                    model, dictionary, encoding, args.mask_strategy,
+-                    args.mask_prob, rng, device, name, source_note_offset)
++                    model, dictionary, segment, args.mask_strategy,
++                    args.mask_prob, rng, device, file_key, source_note_offset)
++                result["segments"] = 1
+                 merge(total, result)
+-                files_evaluated += 1
++                evaluated_for_file += 1
+                 note_rows.extend(file_note_rows)
+-                notes_by_file[name] = visualization_rows(
+-                    encoding, name, source_note_offset, file_note_rows)
++                notes_by_file[file_key] = visualization_rows(
++                    segment, file_key, source_note_offset, file_note_rows)
+                 row = {
+-                    "file": name,
+-                    "notes_in_segment": len(encoding),
++                    "file": file_key,
++                    "source_file": name,
++                    "segment_index": segment_index + 1,
++                    "source_note_offset": source_note_offset,
++                    "notes_in_segment": len(segment),
+                     "masked_tokens": int(result["tokens"]),
+                     "token_accuracy": ratio(result, "correct", "tokens"),
++                    "top3_accuracy": ratio(result, "top3_correct", "tokens"),
+                     "top5_accuracy": ratio(result, "top5_correct", "tokens"),
+                     "note_exact_match": ratio(result, "note_exact", "notes"),
+                 }
+                 rows.append(row)
+                 print("[{}/{}] {} token_accuracy={:.4f}".format(
+-                    files_evaluated, args.samples, name,
+-                    row["token_accuracy"]), flush=True)
+-            except Exception as error:
+-                print("SKIP: {}: {}".format(name, error), flush=True)
++                    files_evaluated + 1, min(args.samples, len(names)),
++                    file_key, row["token_accuracy"]), flush=True)
++            if evaluated_for_file:
++                files_evaluated += 1
++        except Exception as error:
++            print("SKIP: {}: {}".format(name, error), flush=True)
+ 
+-    summary = summarize(total, args, files_seen, files_evaluated, device)
++    summary = summarize(
++        total, args, midi_input, files_seen, files_evaluated, device)
+     output_dir = Path(args.output_dir)
+     output_dir.mkdir(parents=True, exist_ok=True)
+     with open(str(output_dir / "summary.json"), "w") as output:
+         json.dump(summary, output, indent=2, sort_keys=True)
+         output.write("\n")
+     write_csv(output_dir / "details.csv", (
+-        "file", "notes_in_segment", "masked_tokens", "token_accuracy",
+-        "top5_accuracy", "note_exact_match"), rows)
++        "file", "source_file", "segment_index", "source_note_offset",
++        "notes_in_segment", "masked_tokens", "token_accuracy",
++        "top3_accuracy", "top5_accuracy", "note_exact_match"), rows)
+     note_fields = (
+         "file", "segment_note_index", "source_note_index", "measure",
+         "position", "program", "pitch", "duration", "velocity",
+         "time_signature", "tempo", "masked_fields", "error_fields",
+-        "expected_tokens", "predicted_tokens", "note_exact_match")
++        "expected_tokens", "predicted_tokens", "top3_tokens", "top5_tokens",
++        "top5_logits", "top5_probabilities", "note_exact_match")
+     write_csv(output_dir / "masked_notes.csv", note_fields, note_rows)
+     error_rows = [row for row in note_rows if row["error_fields"]]
+     write_csv(output_dir / "errors.csv", note_fields, error_rows)

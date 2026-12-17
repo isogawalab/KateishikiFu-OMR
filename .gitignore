@@ -216,3 +216,39 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# OMR data, checkpoints, and local files
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.aws/
+.codex/
+.agents/
+.git/
+work/
+outputs/
+datasets/
+weights/
+external/
+_release_private/
+*.pt
+*.pth
+*.mid
+*.midi
+
+# 非公開の履歴・データ・実験結果を公開物へ混ぜない
+release_weights/
+evidence/
+*.ckpt
+*.safetensors
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.zip
+*.tar
+*.tar.gz

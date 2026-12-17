@@ -1,0 +1,36 @@
+# クラス番号と記号名の設定例です。利用するモデルのクラス順と一致させてください。
+nc: 33
+names:
+  0: ichi
+  1: ni
+  2: san
+  3: shi
+  4: go
+  5: roku
+  6: shichi
+  7: hachi
+  8: kyu
+  9: ninben
+  10: '1'
+  11: '2'
+  12: '3'
+  13: '4'
+  14: '5'
+  15: '6'
+  16: '7'
+  17: '8'
+  18: '9'
+  19: point
+  20: X
+  21: maru
+  22: sankaku
+  23: ke
+  24: sukui
+  25: hajiki
+  26: suri_ue
+  27: suri_shita
+  28: suri_ueshita
+  29: kurikaeshi_ichi
+  30: kurikaeshi_ni
+  31: utsu
+  32: sharp
